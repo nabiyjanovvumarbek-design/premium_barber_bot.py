@@ -1,0 +1,298 @@
+# premium_barber_bot.py
+import os
+import logging
+import asyncio
+import json
+from datetime import datetime, timedelta
+from functools import wraps
+
+from dotenv import load_dotenv
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+
+# load environment
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN") or ""
+OWNER_ID = int(os.getenv("OWNER_ID") or os.getenv("ADMIN_ID") or 0)
+ANTI_COPY_KEY = os.getenv("ANTI_COPY_KEY", "2002032005030820")
+AI_API_KEY = os.getenv("AI_API_KEY", "0220032008030520")
+DB_FILE = os.getenv("BOT_DB_FILE", "bot_data.json")
+
+# logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("premium_barber_bot")
+
+if not BOT_TOKEN:
+    logger.error("BOT_TOKEN not set in environment. Put BOT_TOKEN in .env or Replit Secrets.")
+    raise SystemExit("BOT_TOKEN not set")
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+# simple persistent storage (JSON) for payments and user access
+def load_store():
+    if os.path.exists(DB_FILE):
+        try:
+            with open(DB_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            logger.exception("Failed to load DB file, starting fresh: %s", e)
+            return {"payments": {}, "user_access": {}}
+    return {"payments": {}, "user_access": {}}
+
+def save_store(store):
+    try:
+        with open(DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(store, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.exception("Failed to save DB file: %s", e)
+
+store = load_store()
+payments = store.get("payments", {})      # str(user_id) -> isoexpiry
+user_access = store.get("user_access", {})  # str(user_id) -> bool
+
+# error log list (in-memory); auto-fix task will read and process
+error_logs = []
+
+def register_error(msg):
+    timestamp = datetime.utcnow().isoformat()
+    entry = {"ts": timestamp, "msg": msg}
+    error_logs.append(entry)
+    logger.warning("Registered error: %s", msg)
+
+# robust owner-only decorator: supports any handler signature
+def owner_only(func):
+    @wraps(func)
+    async def wrapper(*args, **kwargs):
+        # aiogram handlers may pass (message) or (update, context) etc.
+        # we try to extract user id from common positions
+        user_id = None
+        if args:
+            first = args[0]
+            # if it's a Message
+            if isinstance(first, types.Message):
+                user_id = first.from_user.id
+            # If it's Update-like or Context-based, try attributes
+            else:
+                try:
+                    # update.message.from_user.id
+                    user_id = getattr(first, "effective_user", None)
+                    if user_id:
+                        user_id = user_id.id
+                except Exception:
+                    user_id = None
+        # fallback to kwargs
+        if user_id is None and "message" in kwargs:
+            try:
+                user_id = kwargs["message"].from_user.id
+            except Exception:
+                user_id = None
+
+        if user_id is None or int(user_id) != int(OWNER_ID):
+            # if we have a message object, reply; otherwise just return
+            if args and isinstance(args[0], types.Message):
+                await args[0].answer("❌ Siz bosh admin emassiz.")
+            else:
+                logger.warning("Unauthorized attempt to call owner-only command.")
+            return
+        return await func(*args, **kwargs)
+    return wrapper
+
+# ---------------------
+# Handlers
+# ---------------------
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    try:
+        # greet and request language or quick menu
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+        kb.add("UZ", "RU", "TJK", "KG", "AZE")
+        await message.answer("👋 Assalomu alaykum! Tilni tanlang / Выберите язык:", reply_markup=kb)
+    except Exception as e:
+        register_error(f"start_handler_error: {e}")
+
+@dp.message(Command("admin"))
+@owner_only
+async def cmd_admin(message: types.Message):
+    try:
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+        kb.add("Masterlar", "Strijlar")
+        kb.add("Reklama qo'shish", "To'lovlar tarixi")
+        kb.add("Ega o'zgartirish (maxfiy)", "Fix errors")
+        await message.answer("🔐 Bosh admin panel", reply_markup=kb)
+    except Exception as e:
+        register_error(f"admin_handler_error: {e}")
+
+@dp.message(Command("add_user"))
+@owner_only
+async def cmd_add_user(message: types.Message):
+    try:
+        # usage: /add_user 123456789
+        parts = message.text.split()
+        if len(parts) < 2:
+            await message.answer("Foydalanish: /add_user <telegram_id>")
+            return
+        uid = str(int(parts[1]))
+        user_access[uid] = True
+        store["user_access"] = user_access
+        save_store(store)
+        await message.answer(f"✅ Foydalanuvchi {uid} qo'shildi va faol qilindi.")
+    except Exception as e:
+        register_error(f"add_user_error: {e}")
+        await message.answer("Xatolik yuz berdi. Format: /add_user <id>")
+
+@dp.message(Command("set_payment"))
+@owner_only
+async def cmd_set_payment(message: types.Message):
+    try:
+        # format: /set_payment <user_id> <plan>
+        parts = message.text.split()
+        if len(parts) < 3:
+            await message.answer("Format: /set_payment <user_id> <kun|hafta|oy|3oy|6oy|yil>")
+            return
+        uid = str(int(parts[1]))
+        plan = parts[2].lower()
+        now = datetime.utcnow()
+        days_map = {"kun":1, "hafta":7, "oy":30, "3oy":90, "6oy":180, "yil":365}
+        if plan not in days_map:
+            await message.answer("Noma'lum reja. kun/hafta/oy/3oy/6oy/yil")
+            return
+        expiry = now + timedelta(days=days_map[plan])
+        payments[uid] = expiry.isoformat()
+        user_access[uid] = True
+        store["payments"] = payments
+        store["user_access"] = user_access
+        save_store(store)
+        await message.answer(f"✅ To'lov muddati o'rnatildi: {expiry.isoformat()} (UTC)")
+    except Exception as e:
+        register_error(f"set_payment_error: {e}")
+        await message.answer("Xatolik. To'g'ri format: /set_payment <id> <plan>")
+
+@dp.message(Command("change_owner"))
+@owner_only
+async def cmd_change_owner(message: types.Message):
+    global OWNER_ID
+    try:
+        parts = message.text.split()
+        if len(parts) < 2:
+            await message.answer("Format: /change_owner <new_owner_id>")
+            return
+        new_owner = int(parts[1])
+        OWNER_ID = new_owner
+        await message.answer("✅ Bot egasi yangilandi (faqat siz bilasiz).")
+    except Exception as e:
+        register_error(f"change_owner_error: {e}")
+        await message.answer("Xatolik. Format: /change_owner <id>")
+
+@dp.message(Command("send_reklama"))
+@owner_only
+async def cmd_send_reklama(message: types.Message):
+    try:
+        # usage: /send_reklama text...
+        text = message.text.partition(" ")[2].strip()
+        if not text:
+            await message.answer("Matn kiriting: /send_reklama <matn>")
+            return
+        # send only to active users in user_access
+        sent = 0
+        for uid, active in list(user_access.items()):
+            if active:
+                try:
+                    await bot.send_message(int(uid), text)
+                    sent += 1
+                except Exception:
+                    logger.exception("Failed to send reklama to %s", uid)
+        await message.answer(f"📣 Reklama yuborildi. {sent} foydalanuvchiga yuborildi.")
+    except Exception as e:
+        register_error(f"send_reklama_error: {e}")
+        await message.answer("Xatolik reklama yuborishda.")
+
+@dp.message(Command("fix_errors"))
+@owner_only
+async def cmd_fix_errors(message: types.Message):
+    try:
+        if not error_logs:
+            await message.answer("✔️ Xatolar topilmadi.")
+            return
+        # simple auto-fix: we log and clear
+        for e in error_logs:
+            logger.info("Auto-fix processing: %s", e)
+        error_logs.clear()
+        await message.answer("🔧 Xatolar avtomatik tarzda qayta ishlandi va tozalandi.")
+    except Exception as e:
+        register_error(f"fix_errors_error: {e}")
+        await message.answer("Xatolik auto-fix da.")
+
+# ----------------------------
+# Background tasks: payment checker & auto-fix heartbeat
+# ----------------------------
+async def payment_checker_task():
+    while True:
+        try:
+            now = datetime.utcnow()
+            # iterate over a static list of items to avoid runtime mutation issues
+            for uid, iso in list(payments.items()):
+                try:
+                    expiry = datetime.fromisoformat(iso)
+                except Exception:
+                    # if stored wrong, remove and log
+                    register_error(f"bad_iso_for_user_{uid}")
+                    payments.pop(uid, None)
+                    continue
+                if now >= expiry:
+                    # notify user and disable access
+                    try:
+                        await bot.send_message(int(uid), "⚠️ Sizning obunangiz muddati tugadi. Iltimos to'lov qiling.")
+                    except Exception:
+                        logger.exception("Could not send expiry notice to %s", uid)
+                    user_access[str(uid)] = False
+                    # persist change
+                    store["payments"] = payments
+                    store["user_access"] = user_access
+                    save_store(store)
+            # run every 60 seconds (configurable)
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            register_error(f"payment_checker_exception: {e}")
+            await asyncio.sleep(10)
+
+async def auto_fix_heartbeat():
+    while True:
+        try:
+            if error_logs:
+                logger.info("Auto-fix heartbeat: processing %d errors", len(error_logs))
+                # simple strategy: clear warnings (in real: run recovery steps)
+                # Here we simply log them and clear - extendable.
+                for it in list(error_logs):
+                    logger.info("Auto-fix handling: %s", it)
+                error_logs.clear()
+            await asyncio.sleep(30)  # check every 30s
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.exception("auto_fix_heartbeat exception: %s", e)
+            await asyncio.sleep(10)
+
+# ----------------------------
+# Start polling
+# ----------------------------
+async def main():
+    logger.info("Starting background tasks...")
+    # create background tasks
+    asyncio.create_task(payment_checker_task())
+    asyncio.create_task(auto_fix_heartbeat())
+    logger.info("Starting dispatcher polling...")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Shutdown by KeyboardInterrupt")
+    except Exception as e:
+        logger.exception("Fatal error: %s", e)
+        register_error(f"fatal:{e}")
